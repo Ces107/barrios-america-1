@@ -1,0 +1,55 @@
+name: make
+on:
+  workflow_dispatch:
+    inputs:
+      parts: { description: 'how many machines', required: true, default: '18' }
+      who: { description: 'countries, all of this repository', required: true }
+      keep: { description: 'yes: write the branch site', required: false, default: '' }
+permissions: { contents: write }
+concurrency: { group: make, cancel-in-progress: false }
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { parts: '${{ steps.p.outputs.parts }}' }
+    steps:
+      - id: p
+        env: { N: '${{ inputs.parts }}' }
+        run: echo "parts=[$(seq -s, 0 $((N-1)))]" >> "$GITHUB_OUTPUT"
+  part:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy: { fail-fast: false, max-parallel: 20, matrix: { k: '${{ fromJSON(needs.plan.outputs.parts) }}' } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { repository: Ces107/pueblos-america, ref: main }
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.13' }
+      - run: pip install -q duckdb==2.0.1 shapely==2.1.2 numpy
+      - env: { WHO: '${{ inputs.who }}', K: '${{ matrix.k }}', N: '${{ inputs.parts }}' }
+        run: |
+          rm -rf pack rows; mkdir -p pack; for c in $WHO; do curl -sf --retry 4 -o pack/$c.json https://raw.githubusercontent.com/Ces107/pueblos-america/site/pack/$c.json; done
+          python -u tools/pack_quarters.py "$K" "$N" $WHO; rm pack/*.json
+      - uses: actions/upload-artifact@v5
+        with: { name: 'part-${{ matrix.k }}', path: "pack\nrows/part-*", compression-level: 1, retention-days: 5 }
+  join:
+    needs: part
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with: { repository: Ces107/pueblos-america, ref: main, path: t }
+      - run: rm -rf t/rows t/pack
+      - uses: actions/download-artifact@v6
+        with: { path: t, merge-multiple: true }
+      - env: { WHO: '${{ inputs.who }}', KEEP: '${{ inputs.keep }}' }
+        run: |
+          pip install -q duckdb==2.0.1 shapely==2.1.2 numpy
+          python -u t/tools/pack_quarters.py index $WHO; mv t/pack pack; du -sm pack; ls pack/*/*.bin | wc -l; touch .nojekyll
+          cat t/rows/part-*.jsonl | gzip -9 > rows.jsonl.gz
+          [ "$KEEP" = yes ] || exit 0
+          git config user.name Ces107; git config user.email 145301084+Ces107@users.noreply.github.com
+          export GIT_INDEX_FILE=$RUNNER_TEMP/site-index
+          git add -f pack README.md LICENSE .nojekyll rows.jsonl.gz
+          c=$(git commit-tree "$(git write-tree)" -m "The houses of the quarters, release 2026-12-16.0")
+          unset GIT_INDEX_FILE; git push -q --force origin "$c:refs/heads/site"
